@@ -73,7 +73,7 @@ class _UnshardedParameterViews(torch.autograd.Function):
 
 
 class _SavedUnshardedView(tuple):
-    """Graph capture: a saved tensor recorded as (group index, size, stride, offset)."""
+    """Graph capture: a saved weight recorded as (module, group index, size, stride, offset)."""
 
 
 class FsdpModule:
@@ -191,6 +191,14 @@ class FsdpModule:
         # these hooks do not retain a deleted FSDP module.
         module.register_forward_pre_hook(
             lambda hooked_module, _args: cast(FsdpModule, hooked_module).pre_forward()
+        )
+        # Runs even when forward raises, e.g. when activation checkpointing stops a
+        # recomputation early, so the saved-tensor hooks never outlive the forward.
+        module.register_forward_hook(
+            lambda hooked_module, _args, _output: cast(
+                FsdpModule, hooked_module
+            )._exit_captured_saved_tensors_hooks(),
+            always_call=True,
         )
         module.register_forward_hook(
             lambda hooked_module, _args, output: cast(FsdpModule, hooked_module).post_forward(
@@ -332,10 +340,13 @@ class FsdpModule:
             self._bind_captured_unsharded_parameters()
             # Saved weights must be read back from the backward all-gather, not from the
             # forward one whose storage is released in post_forward.
-            self._captured_saved_tensors_hooks = torch.autograd.graph.saved_tensors_hooks(
-                self._pack_saved_tensor, self._unpack_saved_tensor
-            )
+            self._captured_saved_tensors_hooks = self._make_captured_saved_tensors_hooks()
             self._captured_saved_tensors_hooks.__enter__()
+
+    def _exit_captured_saved_tensors_hooks(self) -> None:
+        hooks = self.__dict__.pop("_captured_saved_tensors_hooks", None)
+        if hooks is not None:
+            hooks.__exit__(None, None, None)
 
     def _bind_captured_unsharded_parameters(self) -> None:
         """Graph capture: bind traced views of the gathered weights to the module."""
@@ -371,20 +382,38 @@ class FsdpModule:
         self.context._captured_gradients.extend(grad.to_local() for grad in sharded_grads)
         return sharded_grads
 
-    def _pack_saved_tensor(self, tensor: torch.Tensor) -> object:
-        for index, group in enumerate(self._parameter_groups):
-            if torch._C._is_alias_of(tensor, group._unsharded_model_weight.local_buffer):
-                return _SavedUnshardedView(
-                    (index, tuple(tensor.size()), tuple(tensor.stride()), tensor.storage_offset())
-                )
-        return tensor
+    def _make_captured_saved_tensors_hooks(self) -> torch.autograd.graph.saved_tensors_hooks:
+        """Graph capture: save this module's weights as views to rebuild from the current buffer.
 
-    def _unpack_saved_tensor(self, packed: object) -> torch.Tensor:
-        if not isinstance(packed, _SavedUnshardedView):
-            return packed
-        index, size, stride, offset = packed
-        buffer = self._parameter_groups[index]._unsharded_model_weight.local_buffer
-        return buffer.as_strided(size, stride, offset)
+        Other tensors, and weights saved by enclosing modules, go to the enclosing hooks
+        (activation checkpointing's, or an outer FSDP module's): only the innermost
+        hooks run, so not delegating would disable an enclosing checkpoint.
+        """
+        outer = torch._C._autograd._top_saved_tensors_default_hooks(True)
+        outer_pack, outer_unpack = outer if outer is not None else (None, None)
+
+        def pack(tensor: torch.Tensor) -> object:
+            for index, group in enumerate(self._parameter_groups):
+                if torch._C._is_alias_of(tensor, group._unsharded_model_weight.local_buffer):
+                    return _SavedUnshardedView(
+                        (
+                            self,
+                            index,
+                            tuple(tensor.size()),
+                            tuple(tensor.stride()),
+                            tensor.storage_offset(),
+                        )
+                    )
+            return tensor if outer_pack is None else outer_pack(tensor)
+
+        def unpack(packed: object) -> torch.Tensor:
+            if isinstance(packed, _SavedUnshardedView) and packed[0] is self:
+                _, index, size, stride, offset = packed
+                buffer = self._parameter_groups[index]._unsharded_model_weight.local_buffer
+                return buffer.as_strided(size, stride, offset)
+            return packed if outer_unpack is None else outer_unpack(packed)
+
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
     def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
         """Unshard this FsdpModule's parameter groups immediately.
@@ -462,8 +491,6 @@ class FsdpModule:
         """Return parameters to their sharded resting state after forward compute."""
         deps = None
         if is_capturing_graph():
-            self._captured_saved_tensors_hooks.__exit__(None, None, None)
-            del self._captured_saved_tensors_hooks
             # The output is the last reader of the weights in forward.
             deps = [t for t in tree_leaves(output) if isinstance(t, torch.Tensor)]
         is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
@@ -544,6 +571,13 @@ class FsdpModule:
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
+        if is_capturing_graph():
+            # Activation recomputation that does not re-enter pre_forward (checkpointing a
+            # submodule) reads the bound parameters, so bind views of the backward gather.
+            # They must require grad as in forward, or autograd saves different tensors;
+            # backward hooks run with grad mode off.
+            with torch.enable_grad():
+                self._bind_captured_unsharded_parameters()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""

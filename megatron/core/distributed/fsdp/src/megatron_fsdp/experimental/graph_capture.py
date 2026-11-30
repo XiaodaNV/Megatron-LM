@@ -20,7 +20,8 @@ and each sharded parameter's local gradient, and accumulates into ``main_grad``.
 Replaying the graph does not run any hook, so MFSDP's Python state stays at rest.
 
 Supported configuration: 1-D data-parallel mesh, PADDED layout, regular (non-MXFP8)
-weights, no symmetric memory, no activation recomputation, one backward per step.
+weights, no symmetric memory, one backward per step. Activation recomputation must use
+non-reentrant checkpointing: reentrant checkpointing is incompatible with autograd.grad.
 """
 
 from collections.abc import Callable, Iterator, Sequence

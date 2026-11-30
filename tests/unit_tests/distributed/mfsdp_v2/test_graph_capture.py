@@ -10,11 +10,13 @@ import collections
 import dataclasses
 import random
 
+import pytest
 import torch
 import torch.fx as fx
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
@@ -43,39 +45,59 @@ NUM_FSDP_MODULES = NUM_BLOCKS + 1
 NUM_RANDOM_ORDERS = 10
 GATHER = torch.ops._c10d_functional.all_gather_into_tensor_out.default
 REDUCE_SCATTER = torch.ops._c10d_functional.reduce_scatter_tensor_out.default
+MATMULS = (torch.ops.aten.mm.default, torch.ops.aten.addmm.default)
 
 
 class Block(nn.Module):
     """MLP block whose parameter group holds weights and a bias of different shapes."""
 
-    def __init__(self) -> None:
+    def __init__(self, checkpoint_inside: bool = False) -> None:
         super().__init__()
         self.fc1 = nn.Linear(DIM, 2 * DIM)
         self.fc2 = nn.Linear(2 * DIM, DIM, bias=False)
+        self.checkpoint_inside = checkpoint_inside
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply a residual-free two-layer MLP."""
+        if self.checkpoint_inside:
+            # Recomputation stays inside this FSDP module and does not re-enter its hooks.
+            return checkpoint(self._mlp, x, use_reentrant=False)
+        return self._mlp(x)
+
+    def _mlp(self, x: torch.Tensor) -> torch.Tensor:
         return self.fc2(torch.relu(self.fc1(x)))
 
 
 class Model(nn.Module):
-    """Residual MLP blocks followed by a root-owned head."""
+    """Residual MLP blocks followed by a root-owned head.
 
-    def __init__(self) -> None:
+    ``checkpointing`` is None, "outer" (checkpoint each FSDP block, so recomputation
+    re-enters its hooks), or "inner" (each block checkpoints its own MLP).
+    """
+
+    def __init__(self, checkpointing: str | None = None) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([Block() for _ in range(NUM_BLOCKS)])
+        self.blocks = nn.ModuleList(
+            [Block(checkpoint_inside=checkpointing == "inner") for _ in range(NUM_BLOCKS)]
+        )
         self.head = nn.Linear(DIM, DIM, bias=False)
+        self.checkpointing = checkpointing
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run residual blocks and the head."""
         for block in self.blocks:
-            x = x + block(x)
+            if self.checkpointing == "outer":
+                x = x + checkpoint(block, x, use_reentrant=False)
+            else:
+                x = x + block(x)
         return self.head(x)
 
 
-def _build_model(device: torch.device, world_size: int) -> nn.Module:
+def _build_model(
+    device: torch.device, world_size: int, checkpointing: str | None = None
+) -> nn.Module:
     torch.manual_seed(0)
-    model = Model().to(device)
+    model = Model(checkpointing).to(device)
     mesh = init_device_mesh("cuda", (world_size,))
     placements = Placements(
         dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
@@ -114,11 +136,11 @@ def _max_abs_diff(a: list[torch.Tensor], b: list[torch.Tensor]) -> float:
 
 
 def _capture(
-    distributed_setup,
+    distributed_setup, checkpointing: str | None = None
 ) -> tuple[CapturedTrainStep, nn.Module, nn.Module, list[str]]:
     device = distributed_setup.device
-    captured_model = _build_model(device, distributed_setup.world_size)
-    eager_model = _build_model(device, distributed_setup.world_size)
+    captured_model = _build_model(device, distributed_setup.world_size, checkpointing)
+    eager_model = _build_model(device, distributed_setup.world_size, checkpointing)
     captured = capture_train_step(
         captured_model,
         lambda x: _loss(captured_model, x),
@@ -199,9 +221,14 @@ def test_captured_graph_structure(distributed_setup):
             assert node.args[1], "every release is ordered after its readers"
 
 
-def test_reordered_graph_matches_eager(distributed_setup):
-    """Any node order that respects the graph's edges computes the eager gradients."""
-    captured, _, eager_model, names = _capture(distributed_setup)
+def _num_matmuls(captured: CapturedTrainStep) -> int:
+    return sum(n.target in MATMULS for n in captured.graph.graph.nodes)
+
+
+def _check_reordered_graphs_match_eager(
+    distributed_setup, captured: CapturedTrainStep, eager_model: nn.Module, names: list[str]
+) -> None:
+    """Replay random edge-respecting node orders, with releases poisoned, against eager."""
     poisoned = captured.graph
     for node in poisoned.graph.nodes:
         if node.target == free_storage_:
@@ -217,6 +244,21 @@ def test_reordered_graph_matches_eager(distributed_setup):
         loss, grads = reordered(x)
         assert torch.equal(loss, eager_loss), trial
         assert all(torch.equal(g, e) for g, e in zip(grads, eager_grads, strict=True)), trial
+
+
+def test_reordered_graph_matches_eager(distributed_setup):
+    """Any node order that respects the graph's edges computes the eager gradients."""
+    captured, _, eager_model, names = _capture(distributed_setup)
+    _check_reordered_graphs_match_eager(distributed_setup, captured, eager_model, names)
+
+
+@pytest.mark.parametrize("checkpointing", ["outer", "inner"])
+def test_activation_recompute_matches_eager(distributed_setup, checkpointing):
+    """Non-reentrant recomputation is captured and reads the backward all-gather."""
+    baseline, _, _, _ = _capture(distributed_setup)
+    captured, _, eager_model, names = _capture(distributed_setup, checkpointing)
+    assert _num_matmuls(captured) > _num_matmuls(baseline), "recomputation was not captured"
+    _check_reordered_graphs_match_eager(distributed_setup, captured, eager_model, names)
 
 
 def test_cuda_graph_replay_matches_eager(distributed_setup):
