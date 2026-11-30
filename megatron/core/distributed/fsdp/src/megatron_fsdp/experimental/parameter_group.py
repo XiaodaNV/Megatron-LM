@@ -14,7 +14,7 @@
 
 """Parameter-group runtime state for the minimal Megatron-FSDP path."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from weakref import ReferenceType, ref
@@ -30,6 +30,7 @@ from ..mixed_precision import MixedPrecisionPolicy
 from ..utils import HAVE_TE
 from . import layout_builder
 from .dbuffer import DBuffer
+from .graph_ops import is_capturing_graph
 from .layout import GlobalLayout
 from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
@@ -502,13 +503,29 @@ class FsdpParameterGroup:
                 rowwise=Phase.FORWARD in missing_phases, columnwise=Phase.BACKWARD in missing_phases
             )
             ready_phases = missing_phases
-        self._install_unsharded_parameters(
-            rowwise=Phase.FORWARD in ready_phases, columnwise=Phase.BACKWARD in ready_phases
-        )
-        self.bind_unsharded_parameters()
+        if not is_capturing_graph():
+            # Under graph capture the owning module binds traced views instead; see
+            # unsharded_views().
+            self._install_unsharded_parameters(
+                rowwise=Phase.FORWARD in ready_phases, columnwise=Phase.BACKWARD in ready_phases
+            )
+            self.bind_unsharded_parameters()
         event = torch.cuda.current_stream().record_event()
         for ready_phase in ready_phases:
             self._unshard_events[ready_phase] = event
+
+    def unsharded_views(self) -> tuple[torch.Tensor, ...]:
+        """Each parameter's view into the gathered weights, read from the current buffer.
+
+        Under graph capture, these views are derived from the all-gather's output, so
+        compute that reads them depends on the gather.
+        """
+        if not isinstance(self._unsharded_model_weight, DBuffer):
+            raise NotImplementedError("Graph capture does not support quantized weights.")
+        return tuple(
+            self._unsharded_model_weight.get_tensor_view(index)
+            for index in range(len(self.fsdp_parameters))
+        )
 
     def wait_for_unshard(self, phase: Phase | None) -> None:
         """Make the current stream wait for this group's requested weights."""
@@ -575,7 +592,9 @@ class FsdpParameterGroup:
                     columnwise=columnwise,
                 )
 
-    def release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:
+    def release_unsharded_storage(
+        self, *, rowwise_only: bool = False, deps: Sequence[torch.Tensor] = ()
+    ) -> None:
         """Release gathered weights, or only their MXFP8 rowwise planes.
 
         The caller orders this release after compute on the all-gather stream.
@@ -596,7 +615,7 @@ class FsdpParameterGroup:
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only
-            unsharded_model_weight.release_storage()
+            unsharded_model_weight.release_storage(deps)
             return
         unsharded_model_weight.release_storage(rowwise_only=rowwise_only)
         for parameter in self.fsdp_parameters:
@@ -645,6 +664,36 @@ class FsdpParameterGroup:
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
             fsdp_parameter.unsharded.grad = None
+
+    def reduce_gradients(self, grads: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        """Reduce full local gradients into main_grad; return each parameter's sharded gradient.
+
+        The graph-capture counterpart of the post-accumulate-grad path: gradients arrive
+        as arguments from autograd instead of through ``.grad``, are packed with one
+        operator, and the sharded gradients are returned instead of installed on
+        ``.grad``.
+        """
+        assert self.main_grad is not None
+        if not self.requires_inner_reduction:
+            raise NotImplementedError("Graph capture requires a data-parallel reduction.")
+        partial_grad = DBuffer(
+            mesh=self.mesh,
+            placements=[Partial("avg")] * self.mesh.ndim,
+            layout=self.main_weight.layout,
+            dtype=self.grad_comm_dtype,
+            device=grads[0].device,
+        )
+        partial_grad.pack_tensors([grad.to(self.grad_comm_dtype) for grad in grads])
+        self.reduce_inner_gradients(partial_grad)
+        self.reduce_outer_gradients()
+        return tuple(
+            self.pre_optimizer_main_grad.get_dtensor(index)
+            for index in range(len(self.fsdp_parameters))
+        )
+
+    def install_main_grads(self) -> None:
+        """Bind each sharded parameter's ``.grad`` to the optimizer-layout main_grad."""
+        self._install_sharded_grads(self.pre_optimizer_main_grad)
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
@@ -765,6 +814,9 @@ class FsdpParameterGroup:
 
     def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
         """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
+        if is_capturing_graph():
+            # The captured step returns gradients; .grad is bound outside the graph.
+            return
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
 

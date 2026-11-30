@@ -114,6 +114,9 @@ class FsdpContext:
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
         ] = []
+        # Graph capture only: sharded gradients produced so far in this backward. They are
+        # the last readers available to order releases deferred to autograd completion.
+        self._captured_gradients: list[torch.Tensor] = []
         # Construction-only; empty after finalization.
         self._registered_modules: list[nn.Module] = []
         self._roots = WeakKeyDictionary()

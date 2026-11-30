@@ -15,7 +15,7 @@
 """Distributed tensor buffers for Megatron-FSDP."""
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -25,6 +25,14 @@ from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
+from .graph_ops import (
+    all_gather_into,
+    alloc_storage_,
+    free_storage_,
+    is_capturing_graph,
+    pack_into_,
+    reduce_scatter_into,
+)
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
@@ -189,13 +197,33 @@ class DBuffer:
 
     def reallocate_storage(self) -> None:
         """Restore the local buffer's backing storage to its logical size."""
+        if is_capturing_graph():
+            # The previous release's token orders this allocation after it in the graph.
+            self.local_buffer = alloc_storage_(
+                self.local_buffer,
+                self.local_buffer.numel() * self.local_buffer.element_size(),
+                getattr(self, "_capture_storage_token", None),
+            )
+            self._capture_allocated = True
+            return
         # The allocator may hand back a different address than release_storage() freed.
         # Tensors sharing this Storage read its pointer on each access, so views into the
         # buffer -- including ones autograd saved -- follow it to the new allocation.
         self._resize_storage(self.local_buffer.numel())
 
-    def release_storage(self) -> None:
-        """Release local buffer storage without replacing the Storage object."""
+    def release_storage(self, deps: Sequence[torch.Tensor] = ()) -> None:
+        """Release local buffer storage without replacing the Storage object.
+
+        Args:
+            deps: The buffer's last readers. Under graph capture they order the release
+                after those reads; the eager path orders it by stream instead.
+        """
+        if is_capturing_graph():
+            if not getattr(self, "_capture_allocated", True):
+                return
+            self._capture_storage_token = free_storage_(self.local_buffer, list(deps))
+            self._capture_allocated = False
+            return
         # Autograd may save views that share this Storage object. Resizing the
         # existing Storage releases the allocation while preserving those aliases
         # for a later reallocate_storage().
@@ -391,6 +419,25 @@ class DBuffer:
             source_slice
         )
 
+    def pack_tensors(self, tensors: Sequence[torch.Tensor]) -> None:
+        """Write full logical tensors into this buffer, which must hold each one entirely.
+
+        Under graph capture this is one operator whose output replaces ``local_buffer``,
+        so later readers of the buffer depend on the writes. Writing through per-tensor
+        views instead would leave those readers without an edge to the writes.
+        """
+        offsets = []
+        for index, tensor in enumerate(tensors):
+            owned_range = self._get_owned_range(index)
+            if owned_range is None or owned_range.numel != tensor.numel():
+                raise ValueError(f"DBuffer does not hold logical tensor {index} entirely.")
+            offsets.append(owned_range.buffer_relative_offset)
+        if is_capturing_graph():
+            self.local_buffer = pack_into_(self.local_buffer, list(tensors), offsets)
+            return
+        for tensor, offset in zip(tensors, offsets):
+            self.local_buffer.narrow(0, offset, tensor.numel()).copy_(tensor.reshape(-1))
+
     def _create_or_validate_out(
         self,
         out: "DBuffer | None",
@@ -529,6 +576,16 @@ class DBuffer:
         # existing axis groups for simplicity until we have a clear owner for
         # the combined process group's lifetime and cleanup. Revisit this as a
         # potential performance optimization.
+        if is_capturing_graph():
+            if len(axes) != 1 or not self.layout.has_equal_shard_sizes or out.is_symmetric_memory:
+                raise NotImplementedError(
+                    "Graph capture supports single-axis all-gathers with equal shard sizes "
+                    "and without symmetric memory."
+                )
+            # Write into ``out.local_buffer`` itself so later reads of it depend on the gather.
+            group = self.mesh.get_group(axes[0])
+            out.local_buffer = all_gather_into(out.local_buffer, local_buffer, group)
+            return out
         for axis in axes:
             input_placements = tuple(placements)
             placements[axis] = Replicate()
@@ -587,6 +644,16 @@ class DBuffer:
         out = self._create_or_validate_out(out, placements=placements)
         reduce_op = _get_reduce_op(partial_placement)
         group = self.mesh.get_group(axis)
+        if is_capturing_graph():
+            if not self.layout.has_equal_shard_sizes or self.is_symmetric_memory:
+                raise NotImplementedError(
+                    "Graph capture supports reduce-scatter with equal shard sizes and "
+                    "without symmetric memory."
+                )
+            out.local_buffer = reduce_scatter_into(
+                out.local_buffer, self.local_buffer, partial_placement.reduce_op, group
+            )
+            return out
         if self.is_symmetric_memory:
             # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
             # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.

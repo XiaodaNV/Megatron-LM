@@ -178,10 +178,17 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
-        coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
-        if coordinates.size(0) == 0:
-            raise ValueError(f"Global rank {rank} is not in the device mesh.")
-        coordinate = coordinates[0].tolist()
+        if rank == mesh.get_rank():
+            # Pure-Python lookup: tensor ops on the CPU mesh tensor would be recorded by
+            # make_fx (or rejected under fake tensors) when ranges are computed while tracing.
+            coordinate = mesh.get_coordinate()
+            if coordinate is None:
+                raise ValueError(f"Global rank {rank} is not in the device mesh.")
+        else:
+            coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
+            if coordinates.size(0) == 0:
+                raise ValueError(f"Global rank {rank} is not in the device mesh.")
+            coordinate = coordinates[0].tolist()
         placements = tuple(placements)
         # Innermost Shard axis is the most significant digit of the shard index.
         shard_index = 0

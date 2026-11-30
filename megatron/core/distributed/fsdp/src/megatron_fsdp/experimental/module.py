@@ -27,11 +27,13 @@ from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
+from torch.utils._pytree import tree_leaves
 
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
 from .execution_order import ExecutionEvent, ExecutionOrder
+from .graph_ops import is_capturing_graph
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -43,6 +45,35 @@ from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
+
+
+class _UnshardedParameterViews(torch.autograd.Function):
+    """Graph capture: connect autograd from sharded parameters to their gathered views.
+
+    ``forward`` returns each trainable parameter's view into the already gathered
+    weights. ``backward`` reduces the views' gradients into main_grad and returns the
+    sharded gradients. Autograd sums every use of a view before calling ``backward``
+    once per module invocation, which replaces the per-parameter post-accumulate-grad
+    hooks and their countdown under graph capture.
+    """
+
+    @staticmethod
+    def forward(ctx, module: "FsdpModule", *sharded_parameters: torch.Tensor):
+        ctx.module = module
+        return tuple(
+            view
+            for group in module._parameter_groups
+            if group.requires_grad
+            for view in group.unsharded_views()
+        )
+
+    @staticmethod
+    def backward(ctx, *grads: torch.Tensor):
+        return (None, *ctx.module._reduce_captured_gradients(grads))
+
+
+class _SavedUnshardedView(tuple):
+    """Graph capture: a saved tensor recorded as (group index, size, stride, offset)."""
 
 
 class FsdpModule:
@@ -162,7 +193,9 @@ class FsdpModule:
             lambda hooked_module, _args: cast(FsdpModule, hooked_module).pre_forward()
         )
         module.register_forward_hook(
-            lambda hooked_module, _args, _output: cast(FsdpModule, hooked_module).post_forward()
+            lambda hooked_module, _args, output: cast(FsdpModule, hooked_module).post_forward(
+                output
+            )
         )
         module.register_full_backward_pre_hook(
             lambda hooked_module, _grad_output: cast(FsdpModule, hooked_module).pre_backward()
@@ -179,6 +212,9 @@ class FsdpModule:
         """
 
         def grad_checking_post_backward_hook(module, grad_input, _grad_output):
+            if is_capturing_graph():
+                # Input gradients are the last readers of this module's weights in backward.
+                module._captured_release_deps = [g for g in grad_input if g is not None]
             if all(grad is None for grad in grad_input):
                 context = module.context
                 context._delayed_post_backward_callbacks.append((module, post_backward_hook))
@@ -292,6 +328,63 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             prefetch = not is_recomputing
         self.unshard(Phase.FORWARD, prefetch=prefetch)
+        if is_capturing_graph():
+            self._bind_captured_unsharded_parameters()
+            # Saved weights must be read back from the backward all-gather, not from the
+            # forward one whose storage is released in post_forward.
+            self._captured_saved_tensors_hooks = torch.autograd.graph.saved_tensors_hooks(
+                self._pack_saved_tensor, self._unpack_saved_tensor
+            )
+            self._captured_saved_tensors_hooks.__enter__()
+
+    def _bind_captured_unsharded_parameters(self) -> None:
+        """Graph capture: bind traced views of the gathered weights to the module."""
+        # The currently bound (resting) sharded parameters are the autograd inputs.
+        trainable = [
+            fsdp_parameter.sharded
+            for group in self._parameter_groups
+            if group.requires_grad
+            for fsdp_parameter in group.fsdp_parameters
+        ]
+        # Trainable views come through the Function so their gradients reach the reduction.
+        trainable_views = iter(
+            _UnshardedParameterViews.apply(self, *trainable) if trainable else ()
+        )
+        for group in self._parameter_groups:
+            views = (
+                [next(trainable_views) for _ in group.fsdp_parameters]
+                if group.requires_grad
+                else group.unsharded_views()
+            )
+            for fsdp_parameter, view in zip(group.fsdp_parameters, views, strict=True):
+                group._set_module_parameter(fsdp_parameter.fqns, view)
+
+    def _reduce_captured_gradients(self, grads: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
+        """Graph capture: reduce each trainable group's gradients; return sharded ones."""
+        grad_iter = iter(grads)
+        sharded_grads = []
+        for group in self._parameter_groups:
+            if not group.requires_grad:
+                continue
+            group_grads = [next(grad_iter) for _ in group.fsdp_parameters]
+            sharded_grads.extend(group.reduce_gradients(group_grads))
+        self.context._captured_gradients.extend(grad.to_local() for grad in sharded_grads)
+        return sharded_grads
+
+    def _pack_saved_tensor(self, tensor: torch.Tensor) -> object:
+        for index, group in enumerate(self._parameter_groups):
+            if torch._C._is_alias_of(tensor, group._unsharded_model_weight.local_buffer):
+                return _SavedUnshardedView(
+                    (index, tuple(tensor.size()), tuple(tensor.stride()), tensor.storage_offset())
+                )
+        return tensor
+
+    def _unpack_saved_tensor(self, packed: object) -> torch.Tensor:
+        if not isinstance(packed, _SavedUnshardedView):
+            return packed
+        index, size, stride, offset = packed
+        buffer = self._parameter_groups[index]._unsharded_model_weight.local_buffer
+        return buffer.as_strided(size, stride, offset)
 
     def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
         """Unshard this FsdpModule's parameter groups immediately.
@@ -365,35 +458,50 @@ class FsdpModule:
             for group in self._parameter_groups:
                 group.unshard_parameters(phase)
 
-    def post_forward(self) -> None:
+    def post_forward(self, output: object = None) -> None:
         """Return parameters to their sharded resting state after forward compute."""
+        deps = None
+        if is_capturing_graph():
+            self._captured_saved_tensors_hooks.__exit__(None, None, None)
+            del self._captured_saved_tensors_hooks
+            # The output is the last reader of the weights in forward.
+            deps = [t for t in tree_leaves(output) if isinstance(t, torch.Tensor)]
         is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if is_recomputing:
-            self._release_unsharded_storage(rowwise_only=True)
+            self._release_unsharded_storage(rowwise_only=True, deps=deps)
         else:
-            self.reshard()
+            self.reshard(deps)
         if self.phase is Phase.FORWARD:
             self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
-    def reshard(self) -> None:
+    def reshard(self, deps: list[torch.Tensor] | None = None) -> None:
         """Bind sharded parameters and release full parameter storage."""
         with self._nvtx_range("reshard"):
             self.bind_sharded_parameters()
-            self.release_unsharded_storage()
+            self.release_unsharded_storage(deps)
 
     def bind_sharded_parameters(self) -> None:
         """Install sharded parameter references without changing storage."""
         for group in self._parameter_groups:
             group.bind_sharded_parameters()
 
-    def release_unsharded_storage(self) -> None:
+    def release_unsharded_storage(self, deps: list[torch.Tensor] | None = None) -> None:
         """Free full parameter storage after compute without changing bindings."""
         with self._nvtx_range("release_unsharded_storage"):
-            self._release_unsharded_storage()
+            self._release_unsharded_storage(deps=deps)
 
-    def _release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:
-        """Select and release gathered storage after the current compute finishes."""
+    def _release_unsharded_storage(
+        self, *, rowwise_only: bool = False, deps: list[torch.Tensor] | None = None
+    ) -> None:
+        """Select and release gathered storage after the current compute finishes.
+
+        Under graph capture, ``deps`` are the last readers of the storage. Releases
+        without them (deferred to autograd completion) are ordered after every sharded
+        gradient produced so far, which follow all weight reads in backward.
+        """
+        if is_capturing_graph() and not deps:
+            deps = list(self.context._captured_gradients)
         if rowwise_only:
             groups_to_release = tuple(
                 group for group in self._parameter_groups if group.is_rowwise_unsharded
@@ -408,7 +516,7 @@ class FsdpModule:
         # so no record_stream() call is required for the storage.
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
-                group.release_unsharded_storage(rowwise_only=rowwise_only)
+                group.release_unsharded_storage(rowwise_only=rowwise_only, deps=deps or ())
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
@@ -441,7 +549,7 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        self.release_unsharded_storage()
+        self.release_unsharded_storage(getattr(self, "_captured_release_deps", None))
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
